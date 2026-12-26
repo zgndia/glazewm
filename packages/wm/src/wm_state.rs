@@ -28,6 +28,7 @@ use crate::{
   user_config::UserConfig,
 };
 
+#[allow(clippy::struct_excessive_bools)]
 pub struct WmState {
   /// Root node of the container tree. Monitors are the children of the
   /// root node, followed by workspaces, then split containers/windows.
@@ -80,8 +81,16 @@ pub struct WmState {
   /// State for move-only `grab_and_move` gestures.
   pub grab: crate::grab::GrabState,
 
+  /// Per-window retry counts for post-tile frame reconciliation.
+  #[cfg(target_os = "windows")]
+  pub reconcile_attempts:
+    std::collections::HashMap<wm_platform::WindowId, (u8, Instant)>,
+
   /// Whether the initial state has been populated.
   has_initialized: bool,
+
+  /// Whether managed windows have already been restored on exit.
+  has_restored_windows: bool,
 
   /// Sender for emitting WM-related events.
   event_tx: mpsc::UnboundedSender<WmEvent>,
@@ -111,7 +120,10 @@ impl WmState {
       is_focus_synced: false,
       focus_requests: crate::focus_requests::FocusRequests::default(),
       grab: crate::grab::GrabState::default(),
+      #[cfg(target_os = "windows")]
+      reconcile_attempts: std::collections::HashMap::new(),
       has_initialized: false,
+      has_restored_windows: false,
       event_tx,
       exit_tx,
     }
@@ -834,45 +846,58 @@ impl WmState {
 
     Ok(())
   }
-}
+  /// Restores managed windows on exit (uncloaking, showing, clearing
+  /// effects, and redrawing frames when the OS session is not ending).
+  pub fn restore_managed_windows(&mut self) {
+    if self.has_restored_windows {
+      return;
+    }
+    self.has_restored_windows = true;
 
-impl Drop for WmState {
-  fn drop(&mut self) {
     // Stop animations before resetting windows, so that no animation frame
     // lands after the reset.
     self.animations.cancel_all();
 
     let managed_windows = self.windows();
 
+    // Reset visibility and effects first on Windows so no stalled frame
+    // redraw can leave windows stranded cloaked or hidden.
+    #[cfg(target_os = "windows")]
     for window in &managed_windows {
-      // Redraw windows to their intended positions. On macOS, this will
-      // unhide windows that are on other workspaces.
-      if let Ok(rect) = window.to_rect() {
-        if let Err(err) = window.native().set_frame(&rect) {
-          warn!("Failed to redraw window on cleanup: {:?}", err);
-        }
+      // Windows on hidden workspaces stay invisible after exit unless
+      // they're uncloaked, since `show` has no effect on cloaked
+      // windows. Uncloaking is a no-op for windows that aren't cloaked.
+      if let Err(err) = window.native().set_cloaked(false) {
+        warn!("Failed to uncloak window: {:?}", err);
       }
 
-      // Reset any effects on Windows.
-      #[cfg(target_os = "windows")]
-      {
-        // Windows on hidden workspaces stay invisible after exit unless
-        // they're uncloaked, since `show` has no effect on cloaked
-        // windows. Uncloaking is a no-op for windows that aren't cloaked.
-        if let Err(err) = window.native().set_cloaked(false) {
-          warn!("Failed to uncloak window: {:?}", err);
-        }
+      if let Err(err) = window.native().show() {
+        warn!("Failed to show window: {:?}", err);
+      }
 
-        if let Err(err) = window.native().show() {
-          warn!("Failed to show window: {:?}", err);
-        }
+      let _ = window.native().set_taskbar_visibility(true);
+      let _ = window.native().set_border_color(None);
+      if window.has_applied_transparency() {
+        let _ = window.native().clear_transparency();
+      }
+    }
 
-        let _ = window.native().set_taskbar_visibility(true);
-        let _ = window.native().set_border_color(None);
-        if window.has_applied_transparency() {
-          let _ = window.native().clear_transparency();
+    if !wm_platform::is_session_ending() {
+      for window in &managed_windows {
+        // Redraw windows to their intended positions. On macOS, this will
+        // unhide windows that are on other workspaces.
+        if let Ok(rect) = window.to_rect() {
+          if let Err(err) = window.native().set_frame(&rect) {
+            warn!("Failed to redraw window on cleanup: {:?}", err);
+          }
         }
       }
     }
+  }
+}
+
+impl Drop for WmState {
+  fn drop(&mut self) {
+    self.restore_managed_windows();
   }
 }

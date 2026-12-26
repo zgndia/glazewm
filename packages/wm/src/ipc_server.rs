@@ -45,7 +45,20 @@ impl IpcServer {
     let (unsubscribe_tx, _unsubscribe_rx) = broadcast::channel(16);
 
     let server_addr = format!("127.0.0.1:{}", wm_common::ipc_port());
-    let server = TcpListener::bind(server_addr.clone()).await?;
+    let mut attempts = 0u8;
+    let server = loop {
+      match TcpListener::bind(&server_addr).await {
+        Ok(listener) => break listener,
+        Err(err)
+          if err.kind() == std::io::ErrorKind::AddrInUse
+            && attempts < 9 =>
+        {
+          attempts += 1;
+          tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        Err(err) => return Err(err.into()),
+      }
+    };
     info!("IPC server started on: '{}'.", server_addr);
 
     let task = task::spawn(async move {

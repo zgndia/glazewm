@@ -16,6 +16,7 @@ pub use borders::{is_native_borders_active, BorderManager};
 pub(crate) use display::*;
 pub(crate) use display_listener::*;
 pub use dwm_proxy::*;
+pub use event_loop::is_session_ending;
 pub(crate) use event_loop::*;
 pub(crate) use grab_hook::*;
 pub(crate) use keyboard_hook::*;

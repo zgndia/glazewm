@@ -1,3 +1,6 @@
+#[cfg(target_os = "windows")]
+use std::time::Duration;
+
 use anyhow::Context;
 use wm_common::{
   try_warn, ActiveDrag, ActiveDragOperation, DisplayState,
@@ -463,6 +466,9 @@ pub fn handle_window_moved_or_resized(
           false,
         );
         if should_observe {
+          #[cfg(target_os = "windows")]
+          reconcile_tiling_window(&window, &frame_position, state);
+          #[cfg(not(target_os = "windows"))]
           observe_tiling_size_limits(&window, &frame_position, state);
         }
       }
@@ -545,6 +551,122 @@ fn is_native_window_observable(window: &WindowContainer) -> bool {
     false,
     is_borderless_fs,
   )
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) const MAX_RECONCILE_RETRIES: u8 = 2;
+#[cfg(target_os = "windows")]
+pub(crate) const RECONCILE_WINDOW: Duration = Duration::from_secs(2);
+#[cfg(target_os = "windows")]
+pub(crate) const RECONCILE_VERIFY_DELAY: Duration =
+  Duration::from_millis(150);
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReconcileAction {
+  Matched,
+  SnapBack,
+  ObserveLimits,
+  GiveUp,
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn frame_matches_rect(actual: &Rect, expected: &Rect) -> bool {
+  const TOLERANCE_PX: i32 = 4;
+  (actual.left - expected.left).abs() <= TOLERANCE_PX
+    && (actual.top - expected.top).abs() <= TOLERANCE_PX
+    && (actual.right - expected.right).abs() <= TOLERANCE_PX
+    && (actual.bottom - expected.bottom).abs() <= TOLERANCE_PX
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn decide_tiling_reconcile(
+  actual: &Rect,
+  expected: &Rect,
+  attempts: u8,
+) -> ReconcileAction {
+  const MAX_RETRIES: u8 = 2;
+  const TOLERANCE_PX: i32 = 4;
+
+  if frame_matches_rect(actual, expected) {
+    return ReconcileAction::Matched;
+  }
+
+  let pos_drifted = (actual.x() - expected.x()).abs() > TOLERANCE_PX
+    || (actual.y() - expected.y()).abs() > TOLERANCE_PX;
+
+  if attempts < MAX_RETRIES && (pos_drifted || attempts == 0) {
+    return ReconcileAction::SnapBack;
+  }
+
+  if pos_drifted {
+    ReconcileAction::GiveUp
+  } else {
+    ReconcileAction::ObserveLimits
+  }
+}
+
+/// Verifies a tiled window's OS frame against its expected layout rect:
+/// snaps drifted windows back before blaming min/max size limits.
+#[cfg(target_os = "windows")]
+pub(crate) fn reconcile_tiling_window(
+  window: &WindowContainer,
+  frame_position: &Rect,
+  state: &mut WmState,
+) -> bool {
+  if !window.native().is_valid()
+    || !window.native().has_window_style(WS_CAPTION)
+    || !window.native().is_resizable().unwrap_or(true)
+    || window
+      .monitor()
+      .and_then(|m| m.to_rect().ok())
+      .is_some_and(|mr| {
+        crate::commands::general::is_native_borderless_fullscreen(
+          &window.native(),
+          &mr,
+        )
+      })
+  {
+    return false;
+  }
+
+  let Ok(expected) = window.to_rect() else {
+    return false;
+  };
+  let now = std::time::Instant::now();
+  let window_id = window.native().id();
+  let attempts = state
+    .reconcile_attempts
+    .get(&window_id)
+    .filter(|(_, ts)| {
+      now.saturating_duration_since(*ts) <= RECONCILE_WINDOW
+    })
+    .map_or(0, |(count, _)| *count);
+
+  match decide_tiling_reconcile(frame_position, &expected, attempts) {
+    ReconcileAction::Matched => {
+      state.reconcile_attempts.remove(&window_id);
+      false
+    }
+    ReconcileAction::SnapBack => {
+      debug_assert!(attempts < MAX_RECONCILE_RETRIES);
+      state
+        .reconcile_attempts
+        .insert(window_id, (attempts + 1, now));
+      state
+        .pending_sync
+        .queue_container_to_redraw(window.clone())
+        .queue_suppress_animations();
+      state
+        .animations
+        .schedule_move_finished(window_id, RECONCILE_VERIFY_DELAY);
+      true
+    }
+    ReconcileAction::ObserveLimits => {
+      observe_tiling_size_limits(window, frame_position, state)
+    }
+    ReconcileAction::GiveUp => false,
+  }
 }
 
 /// Compares `frame_position` against `window`'s expected tiled rect,
@@ -1179,5 +1301,36 @@ mod tests {
       &border_delta,
       Some(&ws_rect),
     ));
+  }
+
+  #[test]
+  fn decide_tiling_reconcile_snaps_back_before_observing_limits() {
+    use super::{decide_tiling_reconcile, ReconcileAction};
+
+    let expected = Rect::from_xy(14, 54, 940, 1012);
+    let drifted = Rect::from_xy(200, 100, 940, 1012);
+    let clamped = Rect::from_xy(14, 54, 1050, 1012);
+    let near = Rect::from_xy(16, 55, 938, 1010);
+
+    assert_eq!(
+      decide_tiling_reconcile(&near, &expected, 0),
+      ReconcileAction::Matched
+    );
+    assert_eq!(
+      decide_tiling_reconcile(&clamped, &expected, 0),
+      ReconcileAction::SnapBack
+    );
+    assert_eq!(
+      decide_tiling_reconcile(&clamped, &expected, 1),
+      ReconcileAction::ObserveLimits
+    );
+    assert_eq!(
+      decide_tiling_reconcile(&drifted, &expected, 1),
+      ReconcileAction::SnapBack
+    );
+    assert_eq!(
+      decide_tiling_reconcile(&drifted, &expected, 2),
+      ReconcileAction::GiveUp
+    );
   }
 }

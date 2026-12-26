@@ -92,13 +92,35 @@ impl SystemTray {
         .unwrap_or(false),
     ));
 
-    let tray_icon = dispatcher.dispatch_sync(|| {
-      let tray_icon = Self::create_tray_icon(
-        *animations_enabled.lock().unwrap(),
-        *run_on_startup_enabled.lock().unwrap(),
-      )
-      .unwrap();
-      ThreadBound::new(tray_icon, dispatcher.clone())
+    let mut last_err = None;
+    let mut tray_icon = None;
+    for attempt in 0..3 {
+      let anim = *animations_enabled
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let startup = *run_on_startup_enabled
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let disp = dispatcher.clone();
+      let res = dispatcher.dispatch_sync(move || {
+        Self::create_tray_icon(anim, startup)
+          .map(|icon| ThreadBound::new(icon, disp))
+      });
+      match res {
+        Ok(Ok(icon)) => {
+          tray_icon = Some(icon);
+          break;
+        }
+        Ok(Err(err)) => last_err = Some(err),
+        Err(err) => last_err = Some(err.into()),
+      }
+      if attempt < 2 {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+      }
+    }
+    let tray_icon = tray_icon.ok_or_else(|| {
+      last_err
+        .unwrap_or_else(|| anyhow::anyhow!("Failed to create tray icon."))
     })?;
 
     // Spawn thread to handle tray menu events.
@@ -249,14 +271,17 @@ impl SystemTray {
       }
       #[cfg(target_os = "windows")]
       TrayMenuId::ToggleWindowAnimations => {
-        let mut animations_enabled = animations_enabled.lock().unwrap();
+        let mut animations_enabled = animations_enabled
+          .lock()
+          .unwrap_or_else(std::sync::PoisonError::into_inner);
         dispatcher.set_window_animations_enabled(!*animations_enabled)?;
         *animations_enabled = !*animations_enabled;
         Ok(())
       }
       TrayMenuId::RunOnStartup => {
-        let mut run_on_startup_enabled =
-          run_on_startup_enabled.lock().unwrap();
+        let mut run_on_startup_enabled = run_on_startup_enabled
+          .lock()
+          .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         if *run_on_startup_enabled {
           auto_launch_instance()?.disable()?;

@@ -33,6 +33,8 @@ pub fn unmanage_window(
   state
     .animations
     .cancel(window.native().id(), AnimationKind::Move);
+  #[cfg(target_os = "windows")]
+  state.reconcile_attempts.remove(&window.native().id());
 
   if is_fullscreen_or_borderless(&window) {
     state.pending_sync.queue_leaving_fullscreen();

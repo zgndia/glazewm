@@ -1107,6 +1107,26 @@ impl WindowAnimations {
   ) {
     self.move_finished_tx = Some(tx);
   }
+
+  /// Schedules a delayed `move_finished` check so non-animated or late
+  /// self-repositioning windows are still verified against their layout.
+  #[cfg(target_os = "windows")]
+  pub fn schedule_move_finished(
+    &self,
+    window_id: WindowId,
+    delay: Duration,
+  ) {
+    let Some(tx) = self.move_finished_tx.clone() else {
+      return;
+    };
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+      return;
+    };
+    handle.spawn(async move {
+      tokio::time::sleep(delay).await;
+      let _ = tx.send(window_id);
+    });
+  }
   /// Updates the reference display refresh rate used by the animation
   /// driver for command coalescing, `DwmFlush` fallback sleep, and
   /// per-window frame pacing.

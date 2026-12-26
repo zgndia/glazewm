@@ -52,6 +52,16 @@ mod wm_state;
 #[cfg(test)]
 mod test_utils;
 
+struct StopEventLoopOnDrop(Dispatcher);
+
+impl Drop for StopEventLoopOnDrop {
+  fn drop(&mut self) {
+    if let Err(err) = self.0.stop_event_loop() {
+      tracing::error!("Failed to stop event loop gracefully: {}", err);
+    }
+  }
+}
+
 /// Main entry point for the application.
 ///
 /// Conditionally starts the WM or runs a CLI command based on the given
@@ -71,24 +81,21 @@ fn main() -> anyhow::Result<()> {
 
     let rt = tokio::runtime::Runtime::new()?;
     let (event_loop, dispatcher) = EventLoop::new()?;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
     let task_handle = std::thread::spawn(move || {
+      let _stop_on_drop = StopEventLoopOnDrop(dispatcher.clone());
       rt.block_on(async {
         let start_res =
-          start_wm(config_path, verbosity, &dispatcher).await;
+          start_wm(config_path, verbosity, &dispatcher, shutdown_rx).await;
 
         if let Err(err) = &start_res {
           // If unable to start the WM, the error is fatal and a message
-          // dialog is shown.
+          // dialog is shown unless Windows is ending the session.
           tracing::error!("{:?}", err);
-          dispatcher.show_error_dialog("Fatal error", &err.to_string());
-        }
-
-        if let Err(err) = dispatcher.stop_event_loop() {
-          // Forcefully exit the process to ensure the event loop is
-          // stopped.
-          tracing::error!("Failed to stop event loop gracefully: {}", err);
-          process::exit(1);
+          if !wm_platform::is_session_ending() {
+            dispatcher.show_error_dialog("Fatal error", &err.to_string());
+          }
         }
 
         start_res
@@ -98,9 +105,27 @@ fn main() -> anyhow::Result<()> {
     // Run event loop (blocks until shutdown). This must be on the main
     // thread for macOS compatibility.
     event_loop.run()?;
+    let _ = shutdown_tx.send(true);
+
+    if wm_platform::is_session_ending() {
+      for _ in 0..75 {
+        if task_handle.is_finished() {
+          break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+      }
+      if !task_handle.is_finished() {
+        process::exit(0);
+      }
+    }
 
     // Wait for clean exit of the WM.
-    task_handle.join().unwrap()
+    match task_handle.join() {
+      Ok(res) => res,
+      Err(_) => {
+        Err(anyhow::anyhow!("WM worker thread panicked; see errors.log"))
+      }
+    }
   } else {
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(wm_cli::start(args))
@@ -112,8 +137,13 @@ async fn start_wm(
   config_path: Option<PathBuf>,
   verbosity: Verbosity,
   dispatcher: &Dispatcher,
+  mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
   setup_logging(&verbosity)?;
+  std::panic::set_hook(Box::new(|info| {
+    let backtrace = std::backtrace::Backtrace::force_capture();
+    tracing::error!("PANIC: {info}\n{backtrace}");
+  }));
 
   // Ensure that only one instance of the WM is running.
   let _single_instance = SingleInstance::new()?;
@@ -220,7 +250,9 @@ async fn start_wm(
     wm.process_commands(&startup_commands, None, &mut config)
   {
     tracing::error!("{:?}", err);
-    dispatcher.show_error_dialog("Non-fatal error", &err.to_string());
+    if !wm_platform::is_session_ending() {
+      dispatcher.show_error_dialog("Non-fatal error", &err.to_string());
+    }
   }
 
   let mut grab_listener = GrabListener::new();
@@ -249,6 +281,10 @@ async fn start_wm(
       },
       Some(()) = tray.exit_rx.recv() => {
         tracing::info!("Exiting through system tray.");
+        break;
+      },
+      Ok(()) = shutdown_rx.changed(), if *shutdown_rx.borrow() => {
+        tracing::info!("Received external shutdown signal.");
         break;
       },
       Some(event) = mouse_listener.next_event() => {
@@ -392,7 +428,9 @@ async fn start_wm(
 
     if let Err(err) = res {
       tracing::error!("{:?}", err);
-      dispatcher.show_error_dialog("Non-fatal error", &err.to_string());
+      if !wm_platform::is_session_ending() {
+        dispatcher.show_error_dialog("Non-fatal error", &err.to_string());
+      }
     }
 
     if let Err(err) =
@@ -405,7 +443,10 @@ async fn start_wm(
         crate::commands::general::platform_sync(&mut wm.state, &config)
       {
         tracing::error!("{:?}", err);
-        dispatcher.show_error_dialog("Non-fatal error", &err.to_string());
+        if !wm_platform::is_session_ending() {
+          dispatcher
+            .show_error_dialog("Non-fatal error", &err.to_string());
+        }
       }
     }
   }
@@ -415,7 +456,12 @@ async fn start_wm(
   if let Some(mut manager) = border_manager.take() {
     manager.stop();
   }
-  wm.cleanup(&mut config, &mut ipc_server);
+  wm.cleanup(
+    &mut config,
+    &mut ipc_server,
+    wm_platform::is_session_ending(),
+  );
+  drop(wm);
   wm_platform::clear_cloak_journal();
 
   Ok(())

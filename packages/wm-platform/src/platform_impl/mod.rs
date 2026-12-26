@@ -9,7 +9,7 @@ pub(crate) use platform::*;
 #[cfg(target_os = "windows")]
 pub use platform::{
   dwm_flush, has_custom_borders, has_tacky_borders,
-  is_native_borders_active, restore_pre_hidden,
+  is_native_borders_active, is_session_ending, restore_pre_hidden,
   restore_pre_hidden_opacity, set_current_thread_high_priority,
   take_pre_hidden, BorderManager, DwmProxyHandle, DwmProxyPool,
 };

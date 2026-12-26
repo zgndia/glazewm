@@ -15,15 +15,25 @@ use windows::{
     System::Threading::GetCurrentThreadId,
     UI::WindowsAndMessaging::{
       CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-      GetMessageW, PostMessageW, PostThreadMessageW, RegisterClassW,
-      RegisterWindowMessageW, SendMessageW, TranslateMessage, CS_HREDRAW,
-      CS_VREDRAW, CW_USEDEFAULT, MSG, WINDOW_EX_STYLE, WM_QUIT, WNDCLASSW,
-      WNDPROC, WS_OVERLAPPEDWINDOW,
+      GetMessageW, PostMessageW, PostQuitMessage, PostThreadMessageW,
+      RegisterClassW, RegisterWindowMessageW, SendMessageW,
+      TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, MSG,
+      WINDOW_EX_STYLE, WM_CLOSE, WM_ENDSESSION, WM_QUERYENDSESSION,
+      WM_QUIT, WNDCLASSW, WNDPROC, WS_OVERLAPPEDWINDOW,
     },
   },
 };
 
 use crate::{DispatchFn, Dispatcher, WndProcCallback};
+
+static SESSION_ENDING: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` once Windows has notified this process that the user
+/// session is ending (`WM_ENDSESSION` with `wParam != 0`).
+#[must_use]
+pub fn is_session_ending() -> bool {
+  SESSION_ENDING.load(Ordering::Acquire)
+}
 
 thread_local! {
   /// Custom message ID for dispatching closures to be run on the event
@@ -117,6 +127,18 @@ impl EventLoopSource {
   }
 
   pub(crate) fn send_stop(&self) -> crate::Result<()> {
+    let posted = unsafe {
+      PostMessageW(
+        HWND(self.message_window_handle),
+        WM_CLOSE,
+        WPARAM(0),
+        LPARAM(0),
+      )
+    };
+    if posted.is_ok() {
+      return Ok(());
+    }
+
     unsafe {
       PostThreadMessageW(self.os_thread_id, WM_QUIT, WPARAM(0), LPARAM(0))
     }
@@ -265,6 +287,23 @@ impl EventLoop {
       let dispatch_fn: Box<Box<dyn FnOnce() + Send>> =
         Box::from_raw(wparam.0 as *mut _);
       dispatch_fn();
+      return LRESULT(0);
+    }
+
+    if msg == WM_CLOSE {
+      PostQuitMessage(0);
+      return LRESULT(0);
+    }
+
+    if msg == WM_QUERYENDSESSION {
+      return LRESULT(1);
+    }
+
+    if msg == WM_ENDSESSION {
+      if wparam.0 != 0 {
+        SESSION_ENDING.store(true, Ordering::Release);
+        PostQuitMessage(0);
+      }
       return LRESULT(0);
     }
 

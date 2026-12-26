@@ -24,19 +24,28 @@ pub struct SingleInstance {
 impl SingleInstance {
   /// Implements [`SingleInstance::new`].
   pub(crate) fn new() -> crate::Result<Self> {
-    // Create a named system-wide mutex.
-    let handle = unsafe { CreateMutexW(None, true, APP_GUID) }?;
+    const MAX_ATTEMPTS: u8 = 10;
 
-    if let Err(err) = unsafe { GetLastError() } {
-      if err == ERROR_ALREADY_EXISTS.into() {
-        return Err(crate::Error::Platform(
-          "Another instance of the application is already running."
-            .to_string(),
-        ));
+    for attempt in 0..MAX_ATTEMPTS {
+      // Create a named system-wide mutex.
+      let handle = unsafe { CreateMutexW(None, true, APP_GUID) }?;
+      let already_exists = unsafe { GetLastError() }.err()
+        == Some(ERROR_ALREADY_EXISTS.into());
+
+      if !already_exists {
+        return Ok(Self { handle });
+      }
+
+      let _ = unsafe { CloseHandle(handle) };
+      if attempt + 1 < MAX_ATTEMPTS {
+        std::thread::sleep(std::time::Duration::from_millis(100));
       }
     }
 
-    Ok(Self { handle })
+    Err(crate::Error::Platform(
+      "Another instance of the application is already running."
+        .to_string(),
+    ))
   }
 
   /// Implements [`SingleInstance::is_running`].

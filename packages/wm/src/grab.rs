@@ -258,10 +258,13 @@ fn finish(
       state,
       config,
     )?;
-  } else if let Ok(frame) = window.native().frame() {
-    window.update_native_properties(|properties| {
-      properties.frame = frame;
-    });
+  } else {
+    let frame = window.native().frame().ok();
+    if let Some(frame) = frame {
+      window.update_native_properties(|properties| {
+        properties.frame = frame;
+      });
+    }
   }
 
   let Some(window) = state.window_from_native(&grab.native) else {

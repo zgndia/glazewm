@@ -3,7 +3,7 @@ use std::time::Duration;
 use tokio::task;
 use tracing::warn;
 use windows::{
-  core::PWSTR,
+  core::{w, PWSTR},
   Win32::{
     Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, POINT, RECT},
     Graphics::{
@@ -32,23 +32,23 @@ use windows::{
         SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT,
       },
       WindowsAndMessaging::{
-        EnumWindows, FlashWindowEx, GetAncestor, GetClassNameW,
-        GetDesktopWindow, GetForegroundWindow, GetLayeredWindowAttributes,
-        GetShellWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
-        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-        IsWindowVisible, IsZoomed, SendNotifyMessageW,
-        SetForegroundWindow, SetLayeredWindowAttributes,
-        SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
-        ShowWindowAsync, WindowFromPoint, FLASHWINFO, FLASHW_STOP,
-        GA_PARENT, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, GW_OWNER,
-        HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
+        EnumChildWindows, EnumWindows, FlashWindowEx, GetAncestor,
+        GetClassNameW, GetDesktopWindow, GetForegroundWindow,
+        GetLayeredWindowAttributes, GetPropW, GetShellWindow, GetWindow,
+        GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
+        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+        IsZoomed, SendNotifyMessageW, SetForegroundWindow,
+        SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPlacement,
+        SetWindowPos, ShowWindowAsync, WindowFromPoint, FLASHWINFO,
+        FLASHW_STOP, GA_PARENT, GA_ROOT, GWL_EXSTYLE, GWL_STYLE,
+        GW_HWNDPREV, GW_OWNER, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
         LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LWA_COLORKEY,
         SET_WINDOW_POS_FLAGS, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
-        SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER,
-        SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-        SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA,
-        WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
-        WPF_ASYNCWINDOWPLACEMENT, WS_DLGFRAME, WS_EX_LAYERED,
+        SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE,
+        SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER,
+        SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+        SW_SHOWNA, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE,
+        WM_CLOSE, WPF_ASYNCWINDOWPLACEMENT, WS_DLGFRAME, WS_EX_LAYERED,
         WS_EX_TOPMOST, WS_THICKFRAME,
       },
     },
@@ -608,9 +608,96 @@ impl NativeWindow {
 
     if result.is_ok() {
       super::cloak_guard::note_cloaked(self.hwnd(), cloaked);
+      self.sync_cross_process_children_visibility(cloaked);
     }
 
     result
+  }
+
+  fn cross_process_children(&self) -> Vec<HWND> {
+    let mut children: Vec<HWND> = Vec::new();
+
+    #[allow(clippy::items_after_statements)]
+    extern "system" fn collect_cross_process_children_proc(
+      container: HWND,
+      data: LPARAM,
+    ) -> BOOL {
+      // Skip hidden containers so app-managed hidden WebView2 tabs stay
+      // hidden.
+      if !unsafe { IsWindowVisible(container) }.as_bool() {
+        return true.into();
+      }
+
+      let child = HWND(
+        unsafe { GetPropW(container, w!("CrossProcessChildHWND")) }.0,
+      );
+      if child.0 == 0 {
+        return true.into();
+      }
+
+      let child_is_window = unsafe { IsWindow(child) }.as_bool();
+      let child_is_top_level =
+        unsafe { GetAncestor(child, GA_PARENT) == GetDesktopWindow() };
+      let back_parent =
+        unsafe { GetPropW(child, w!("CrossProcessParentHWND")) }.0;
+
+      if is_verified_cross_process_child(
+        container.0,
+        child.0,
+        child_is_window,
+        child_is_top_level,
+        back_parent,
+      ) {
+        let children = data.0 as *mut Vec<HWND>;
+        unsafe {
+          if !(*children).contains(&child) {
+            (*children).push(child);
+          }
+        }
+      }
+
+      true.into()
+    }
+
+    unsafe {
+      let _ = EnumChildWindows(
+        self.hwnd(),
+        Some(collect_cross_process_children_proc),
+        LPARAM(std::ptr::from_mut(&mut children) as _),
+      );
+    }
+
+    children
+  }
+
+  fn sync_cross_process_children_visibility(&self, cloaked: bool) {
+    let vis_flag = if cloaked {
+      SWP_HIDEWINDOW
+    } else {
+      SWP_SHOWWINDOW
+    };
+
+    for child in self.cross_process_children() {
+      // Keep Z-order and styles untouched (`SWP_NOZORDER`, no
+      // `WS_EX_LAYERED`) so WinUI3 caption controls stay uncovered and
+      // WebView2 composition stays intact.
+      let _ = unsafe {
+        SetWindowPos(
+          child,
+          HWND(0),
+          0,
+          0,
+          0,
+          0,
+          vis_flag
+            | SWP_NOMOVE
+            | SWP_NOSIZE
+            | SWP_NOZORDER
+            | SWP_NOACTIVATE
+            | SWP_ASYNCWINDOWPOS,
+        )
+      };
+    }
   }
 
   /// Makes the window opaque again if it was left fully transparent
@@ -1145,6 +1232,21 @@ fn token_flag(
   flag
 }
 
+fn is_verified_cross_process_child(
+  container: isize,
+  child: isize,
+  child_is_window: bool,
+  child_is_top_level: bool,
+  back_parent: isize,
+) -> bool {
+  container != 0
+    && child != 0
+    && child != container
+    && child_is_window
+    && child_is_top_level
+    && back_parent == container
+}
+
 fn is_target_out_of_reach(
   wm_has_reach: bool,
   target_elevated: Option<bool>,
@@ -1261,8 +1363,8 @@ fn on_top_past(
 #[cfg(test)]
 mod tests {
   use super::{
-    directly_behind_past_owned, is_target_out_of_reach, on_top_past,
-    owner_chain_contains,
+    directly_behind_past_owned, is_target_out_of_reach,
+    is_verified_cross_process_child, on_top_past, owner_chain_contains,
   };
 
   fn owner_of(hwnd: isize) -> isize {
@@ -1326,5 +1428,16 @@ mod tests {
     assert!(is_target_out_of_reach(false, None, Some(false)));
     assert!(is_target_out_of_reach(false, Some(false), None));
     assert!(is_target_out_of_reach(false, None, None));
+  }
+
+  #[test]
+  fn verifies_bidirectional_top_level_cross_process_children() {
+    assert!(is_verified_cross_process_child(10, 20, true, true, 10));
+    assert!(!is_verified_cross_process_child(0, 20, true, true, 0));
+    assert!(!is_verified_cross_process_child(10, 0, true, true, 10));
+    assert!(!is_verified_cross_process_child(10, 10, true, true, 10));
+    assert!(!is_verified_cross_process_child(10, 20, false, true, 10));
+    assert!(!is_verified_cross_process_child(10, 20, true, false, 10));
+    assert!(!is_verified_cross_process_child(10, 20, true, true, 30));
   }
 }

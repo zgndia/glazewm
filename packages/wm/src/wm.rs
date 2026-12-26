@@ -43,7 +43,7 @@ use crate::{
     handle_window_focused, handle_window_hidden,
     handle_window_minimize_ended, handle_window_minimized,
     handle_window_moved_or_resized, handle_window_shown,
-    handle_window_title_changed, observe_tiling_size_limits,
+    handle_window_title_changed, reconcile_tiling_window,
   },
   ipc_server::IpcServer,
   models::{Container, WorkspaceTarget},
@@ -861,6 +861,15 @@ impl WindowManager {
       properties.frame = frame_position.clone();
     });
 
+    if !window.native().is_maximized().unwrap_or(false) {
+      let shadow_borders = window.native().shadow_borders().ok();
+      if let Some(shadow_borders) = shadow_borders {
+        window.update_native_properties(|properties| {
+          properties.shadow_borders = shadow_borders;
+        });
+      }
+    }
+
     let should_fullscreen = state
       .nearest_monitor(&window.native())
       .and_then(|monitor| monitor.displayed_workspace())
@@ -888,7 +897,7 @@ impl WindowManager {
       return Ok(());
     }
 
-    if observe_tiling_size_limits(&window, &frame_position, state)
+    if reconcile_tiling_window(&window, &frame_position, state)
       && state.pending_sync.has_changes()
     {
       platform_sync(state, config)?;
@@ -902,28 +911,35 @@ impl WindowManager {
     &mut self,
     config: &mut UserConfig,
     ipc_server: &mut IpcServer,
+    skip_shutdown_commands: bool,
   ) {
     // Stop all active animations and restore any proxy-hidden windows
     // before shutdown commands run.
     self.state.animations.cancel_all();
-    self.state.emit_event(WmEvent::ApplicationExiting);
 
     // Ensure that the WM is unpaused, otherwise, shutdown commands won't
     // get executed.
     self.state.is_paused = false;
 
-    // Run user's shutdown commands, resolving companion bar commands in
-    // priority order: ZeFork -> Zebar -> none.
-    let shutdown_commands =
-      crate::user_config::resolve_companion_bar_commands(
-        &config.value.general.shutdown_commands,
-        crate::user_config::detect_companion_bar().as_ref(),
-      );
-    if let Err(err) =
-      self.process_commands(&shutdown_commands, None, config)
-    {
-      tracing::warn!("Failed to run shutdown commands: {:?}", err);
+    if !skip_shutdown_commands {
+      // Run user's shutdown commands, resolving companion bar commands in
+      // priority order: ZeFork -> Zebar -> none.
+      let shutdown_commands =
+        crate::user_config::resolve_companion_bar_commands(
+          &config.value.general.shutdown_commands,
+          crate::user_config::detect_companion_bar().as_ref(),
+        );
+      if let Err(err) =
+        self.process_commands(&shutdown_commands, None, config)
+      {
+        tracing::warn!("Failed to run shutdown commands: {:?}", err);
+      }
     }
+
+    // Restore managed windows before notifying IPC clients (including
+    // `glazefork-watcher`) that the WM is exiting cleanly.
+    self.state.restore_managed_windows();
+    self.state.emit_event(WmEvent::ApplicationExiting);
 
     // Emit remaining WM events before exiting.
     while let Ok(wm_event) = self.event_rx.try_recv() {

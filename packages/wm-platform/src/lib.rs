@@ -59,6 +59,20 @@ pub fn enable_cloak_journal(path: std::path::PathBuf) {
   let _ = path;
 }
 
+/// Returns `true` once Windows notifies the process that the user session
+/// is ending (`WM_ENDSESSION`). Always `false` on non-Windows platforms.
+#[must_use]
+pub fn is_session_ending() -> bool {
+  #[cfg(target_os = "windows")]
+  {
+    platform_impl::is_session_ending()
+  }
+  #[cfg(not(target_os = "windows"))]
+  {
+    false
+  }
+}
+
 /// Clears the cloak journal (call on clean exit).
 pub fn clear_cloak_journal() {
   #[cfg(target_os = "windows")]

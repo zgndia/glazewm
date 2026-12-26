@@ -97,13 +97,34 @@ pub fn manage_window(
     );
 
     // Sibling containers need to be redrawn if the window is tiling.
-    state.pending_sync.queue_container_to_redraw(
-      if window.state() == WindowState::Tiling {
-        window.parent().context("No parent.")?
+    if window.state() == WindowState::Tiling {
+      let workspace = window.workspace().context("No workspace.")?;
+      let layout_changed =
+        crate::commands::container::enforce_size_limits(&workspace, state)
+          .unwrap_or(false);
+      let parent = window.parent().context("No parent.")?;
+      #[cfg(target_os = "windows")]
+      {
+        let verify_delay = std::time::Duration::from_millis(350);
+        for sibling in parent
+          .tiling_children()
+          .filter_map(|child| child.as_window_container().ok())
+        {
+          state
+            .animations
+            .schedule_move_finished(sibling.native().id(), verify_delay);
+        }
+      }
+      if layout_changed {
+        state
+          .pending_sync
+          .queue_containers_to_redraw(workspace.tiling_children());
       } else {
-        window.into()
-      },
-    );
+        state.pending_sync.queue_container_to_redraw(parent);
+      }
+    } else {
+      state.pending_sync.queue_container_to_redraw(window);
+    }
   } else {
     #[cfg(target_os = "windows")]
     wm_platform::restore_pre_hidden(native_window_id);

@@ -32,7 +32,8 @@ pub fn handle_window_shown(
         WindowState::Fullscreen(_) | WindowState::Minimized
       ) && window.active_drag().is_none()
       {
-        if let Ok(frame) = window.native().frame() {
+        let frame = window.native().frame().ok();
+        if let Some(frame) = frame {
           window.update_native_properties(|properties| {
             properties.frame = frame;
           });
